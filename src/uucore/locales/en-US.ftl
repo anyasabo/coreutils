@@ -102,14 +102,6 @@ mode-diag-help-syntax = a mode is either octal, as in 644, or clauses such as u+
 # Shared recursive chown/chgrp/chmod diagnostics (uucore::perms)
 perms-cannot-access = cannot access { $file }: { $error }
 perms-cannot-access-replaced = cannot access { $file }: replaced while it was being processed
-perms-group-changed = changed group of { $file } from { $from } to { $to }
-perms-ownership-changed = changed ownership of { $file } from { $from } to { $to }
-perms-group-change-failed = failed to change group of { $file } from { $from } to { $to }
-perms-ownership-change-failed = failed to change ownership of { $file } from { $from } to { $to }
-perms-group-retained = group of { $file } retained as { $owner }
-perms-ownership-retained = ownership of { $file } retained as { $owner }
-perms-error-changing-group = changing group of { $file }: { $error }
-perms-error-changing-ownership = changing ownership of { $file }: { $error }
 
 # Encoding/decoding error messages (base32, base64, basenc)
 encoding-error-invalid-input = invalid input
