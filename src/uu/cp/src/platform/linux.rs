@@ -8,6 +8,7 @@
 use rustix::fs::{SeekFrom, ioctl_ficlone, seek};
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
@@ -45,7 +46,7 @@ enum CloneFallback {
     /// Raise an error.
     Error,
 
-    /// Copy the bytes with [`buf_copy::copy_fast`].
+    /// Copy the bytes with [`copy_file_range_then_copy_fast`].
     FSCopy,
 
     /// Use [`sparse_copy_fd`]
@@ -97,7 +98,7 @@ fn clone(
                 }
                 Err(CpError::IoErrContext(err.into(), context.to_owned()))
             }
-            CloneFallback::FSCopy => buf_copy::copy_fast(src_file, &mut dst_file)
+            CloneFallback::FSCopy => copy_file_range_then_copy_fast(src_file, &mut dst_file)
                 .map_err(|e| CpError::IoErrContext(e, context.to_owned())),
             CloneFallback::SparseCopy => sparse_copy_fd(src_file, &dst_file, context),
             CloneFallback::SparseCopyWithoutHole => {
@@ -106,6 +107,55 @@ fn clone(
         };
     }
     Ok(())
+}
+
+/// Copy with `copy_file_range`, then with [`buf_copy::copy_fast`] for the
+/// rest, if any.
+///
+/// This is the fallback when FICLONE fails and reflink is allowed. In this
+/// case, only `copy_file_range` lets the filesystem offload the copy: ZFS
+/// block cloning across datasets (FICLONE fails with EXDEV across mounts),
+/// and NFS 4.2 or CIFS server-side copy. Until 0.9.0, `std::io::copy` made
+/// this call here. `--reflink=never` does not come here, because
+/// `copy_file_range` can reflink (#13064).
+fn copy_file_range_then_copy_fast(src_file: &mut File, dst_file: &mut File) -> io::Result<()> {
+    if copy_file_range_all(&*src_file, &*dst_file)? {
+        return Ok(());
+    }
+    // Both descriptors are at the offset where `copy_file_range` stopped.
+    buf_copy::copy_fast(src_file, dst_file)
+}
+
+/// Copy from the current offset of `src_file` to EOF with `copy_file_range`.
+///
+/// Returns `Ok(false)` if the caller must copy the rest in another way. The
+/// cases are those of the `copy_file_range` loop of `std::io::copy`:
+/// - the first call fails with an error that means "not possible for these
+///   files" (ENOSYS, EXDEV, EINVAL, EPERM, EOPNOTSUPP, EBADF),
+/// - the first call returns 0, which procfs files do,
+/// - a call fails with EOVERFLOW.
+fn copy_file_range_all(src_file: impl AsFd, dst_file: impl AsFd) -> io::Result<bool> {
+    use rustix::io::Errno;
+    // 1 GiB, so that a large offset does not give EOVERFLOW.
+    const CHUNK: usize = 1 << 30;
+    let mut copied = false;
+    loop {
+        match rustix::fs::copy_file_range(&src_file, None, &dst_file, None, CHUNK) {
+            Ok(0) => return Ok(copied),
+            Ok(_) => copied = true,
+            Err(Errno::INTR) => {}
+            Err(Errno::OVERFLOW) => return Ok(false),
+            Err(
+                Errno::NOSYS
+                | Errno::XDEV
+                | Errno::INVAL
+                | Errno::PERM
+                | Errno::OPNOTSUPP
+                | Errno::BADF,
+            ) if !copied => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// Whether `path` still resolves to the inode behind `file`.
@@ -658,4 +708,88 @@ fn handle_reflink_never_sparse_always(
     }
 
     Ok((copy_debug, copy_method))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, Write};
+
+    fn file_with(data: &[u8]) -> (tempfile::TempDir, File) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("src"))
+            .unwrap();
+        file.write_all(data).unwrap();
+        file.rewind().unwrap();
+        (dir, file)
+    }
+
+    fn read_back(file: &mut File) -> Vec<u8> {
+        file.rewind().unwrap();
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn new_dst(dir: &tempfile::TempDir) -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("dst"))
+            .unwrap()
+    }
+
+    // These tests check the bytes, not the syscall: in a sandbox without
+    // copy_file_range (ENOSYS or EPERM), the splice fallback copies them.
+    #[test]
+    fn copy_file_range_then_copy_fast_copies_regular_file() {
+        let data: Vec<u8> = (0..=255).cycle().take(3 * 1024 * 1024 + 7).collect();
+        let (dir, mut src) = file_with(&data);
+        let mut dst = new_dst(&dir);
+        copy_file_range_then_copy_fast(&mut src, &mut dst).unwrap();
+        assert_eq!(read_back(&mut dst), data);
+    }
+
+    #[test]
+    fn copy_file_range_then_copy_fast_continues_from_current_offset() {
+        let (dir, mut src) = file_with(b"skip-this|copy-this");
+        src.seek(io::SeekFrom::Start(10)).unwrap();
+        let mut dst = new_dst(&dir);
+        copy_file_range_then_copy_fast(&mut src, &mut dst).unwrap();
+        assert_eq!(read_back(&mut dst), b"copy-this");
+    }
+
+    #[test]
+    fn copy_file_range_all_falls_back_on_empty_and_unsupported() {
+        // An empty source: nothing to copy, the caller copies nothing more.
+        let (dir, src) = file_with(b"");
+        let dst = File::create(dir.path().join("dst")).unwrap();
+        assert!(!copy_file_range_all(&src, &dst).unwrap());
+
+        // A pipe as the destination: copy_file_range fails with EINVAL.
+        let (src_dir, src) = file_with(b"data");
+        let (_pipe_read, pipe_write) = io::pipe().unwrap();
+        assert!(!copy_file_range_all(&src, &pipe_write).unwrap());
+        drop(src_dir);
+    }
+
+    #[test]
+    fn copy_file_range_then_copy_fast_copies_procfs_file() {
+        // procfs files have st_size 0 but have data. copy_file_range
+        // returns 0 for them (or EXDEV across filesystems on Linux 5.19 and
+        // later), so the fallback must copy them.
+        let mut src = File::open("/proc/self/mountinfo").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dst_path = dir.path().join("dst");
+        let mut dst = File::create(&dst_path).unwrap();
+        assert!(!copy_file_range_all(&src, &dst).unwrap());
+        copy_file_range_then_copy_fast(&mut src, &mut dst).unwrap();
+        drop(dst);
+        assert!(!std::fs::read(&dst_path).unwrap().is_empty());
+    }
 }
